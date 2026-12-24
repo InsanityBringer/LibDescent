@@ -402,7 +402,9 @@ namespace LibDescent.Data
                 bogusTexture.Data[i * 64 + i] = 193;
                 bogusTexture.Data[i * 64 + (63 - i)] = 193;
             }
-            Bitmaps.Add(bogusTexture);
+            List<PIGImage> images = new List<PIGImage>();
+            List<SoundData> sounds = new List<SoundData>();
+            images.Add(bogusTexture);
 
             if (LoadData)
                 br.BaseStream.Seek(DataPointer, SeekOrigin.Begin);
@@ -454,7 +456,7 @@ namespace LibDescent.Data
 
                 PIGImage image = new PIGImage(lx, ly, framedata, flags, average, offset, imagename, big);
                 image.LocalName = localNameBytes;
-                Bitmaps.Add(image);
+                images.Add(image);
             }
 
             for (int i = 0; i < numSounds; i++)
@@ -485,35 +487,41 @@ namespace LibDescent.Data
                 sound.LocalName = localNameBytes;
                 sound.Offset = offset;
                 sound.Length = num1;
-                Sounds.Add(sound);
+                sounds.Add(sound);
             }
             
             int basePointer = (int)br.BaseStream.Position;
 
-            for (int i = 1; i < Bitmaps.Count; i++)
+            for (int i = 1; i < images.Count; i++)
             {
-                br.BaseStream.Seek(basePointer + Bitmaps[i].Offset, SeekOrigin.Begin);
-                if ((Bitmaps[i].Flags & PIGImage.BM_FLAG_RLE) != 0)
+                br.BaseStream.Seek(basePointer + images[i].Offset, SeekOrigin.Begin);
+                if ((images[i].Flags & PIGImage.BM_FLAG_RLE) != 0)
                 {
                     int compressedSize = br.ReadInt32();
-                    Bitmaps[i].Data = br.ReadBytes(compressedSize - 4);
+                    images[i].Data = br.ReadBytes(compressedSize - 4);
                 }
                 else
                 {
-                    Bitmaps[i].Data = br.ReadBytes(Bitmaps[i].Width * Bitmaps[i].Height);
+                    images[i].Data = br.ReadBytes(images[i].Width * images[i].Height);
                 }
             }
 
-            for (int i = 0; i < Sounds.Count; i++)
+            for (int i = 0; i < sounds.Count; i++)
             {
-                br.BaseStream.Seek(basePointer + Sounds[i].Offset, SeekOrigin.Begin);
+                br.BaseStream.Seek(basePointer + sounds[i].Offset, SeekOrigin.Begin);
 
-                var soundBytes = br.ReadBytes(Sounds[i].Length);
+                var soundBytes = br.ReadBytes(sounds[i].Length);
 
-                var ps = Sounds[i];
+                var ps = sounds[i];
 
                 ps.Data = soundBytes;
             }
+
+            //Only replace the old bitmaps and sounds once everything has been read, so that a failed read leaves them alone
+            Bitmaps.Clear();
+            Bitmaps.AddRange(images);
+            Sounds.Clear();
+            Sounds.AddRange(sounds);
 
             br.Dispose();
         }

@@ -34,6 +34,11 @@ namespace LibDescent.Data
         public PIGFile()
         {
             Bitmaps = new List<PIGImage>(2620);
+            Bitmaps.Add(CreateBogusImage());
+        }
+
+        private static PIGImage CreateBogusImage()
+        {
             //Init a bogus texture for all piggyfiles
             PIGImage bogusTexture = new PIGImage(64, 64, 0, 0, 0, 0, "bogus", 0);
             bogusTexture.Data = new byte[64 * 64];
@@ -47,7 +52,7 @@ namespace LibDescent.Data
                 bogusTexture.Data[i * 64 + i] = 193;
                 bogusTexture.Data[i * 64 + (63 - i)] = 193;
             }
-            Bitmaps.Add(bogusTexture);
+            return bogusTexture;
         }
 
         public void Read(Stream stream)
@@ -69,6 +74,7 @@ namespace LibDescent.Data
             }
 
             int textureCount = br.ReadInt32();
+            List<PIGImage> images = new List<PIGImage>();
 
             for (int x = 0; x < textureCount; x++)
             {
@@ -93,25 +99,30 @@ namespace LibDescent.Data
                 int offset = br.ReadInt32();
 
                 PIGImage image = new PIGImage(lx, ly, framedata, flag, average, offset, imagename, extension);
-                Bitmaps.Add(image);
+                images.Add(image);
             }
             startptr = br.BaseStream.Position;
 
-            for (int i = 1; i < Bitmaps.Count; i++)
+            for (int i = 0; i < images.Count; i++)
             {
-                br.BaseStream.Seek(startptr + Bitmaps[i].Offset, SeekOrigin.Begin);
-                if (Bitmaps[i].RLECompressed)
+                br.BaseStream.Seek(startptr + images[i].Offset, SeekOrigin.Begin);
+                if (images[i].RLECompressed)
                 {
                     int compressedSize = br.ReadInt32();
-                    Bitmaps[i].Data = br.ReadBytes(compressedSize - 4);
+                    images[i].Data = br.ReadBytes(compressedSize - 4);
                 }
                 else
                 {
-                    Bitmaps[i].Data = br.ReadBytes(Bitmaps[i].Width * Bitmaps[i].Height);
+                    images[i].Data = br.ReadBytes(images[i].Width * images[i].Height);
                 }
                 //images[i].LoadData(br);
             }
-            
+
+            //Only replace the old contents once everything has been read, so that a failed read leaves them alone
+            Bitmaps.Clear();
+            Bitmaps.Add(CreateBogusImage()); //Write always skips the first entry, so it has to be the bogus image
+            Bitmaps.AddRange(images);
+
             br.Dispose();
         }
 
