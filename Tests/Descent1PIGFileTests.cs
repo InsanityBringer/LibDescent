@@ -1,7 +1,9 @@
 ﻿using LibDescent.Data;
 using NUnit.Framework;
+using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 
 namespace LibDescent.Tests
 {
@@ -61,6 +63,74 @@ namespace LibDescent.Tests
             {
                 piggie.Write(newFile);
             }
+        }
+
+        /// <summary>
+        /// Builds a PIG file without game data, with 8x8 bitmaps and 4 byte sounds that are filled with their own index plus one.
+        /// </summary>
+        private static byte[] MakePigWithoutGameData(string[] bitmaps, string[] sounds)
+        {
+            using MemoryStream ms = new();
+            using BinaryWriter bw = new(ms);
+            bw.Write(bitmaps.Length);
+            bw.Write(sounds.Length);
+            for (int i = 0; i < bitmaps.Length; i++)
+            {
+                bw.Write(Encoding.ASCII.GetBytes(bitmaps[i].PadRight(8, '\0')));
+                bw.Write(new byte[] { 0, 8, 8, 0, 0 }); //Frame data, width, height, flags, average color
+                bw.Write(i * 64);
+            }
+            for (int i = 0; i < sounds.Length; i++)
+            {
+                bw.Write(Encoding.ASCII.GetBytes(sounds[i].PadRight(8, '\0')));
+                bw.Write(4);
+                bw.Write(4);
+                bw.Write(bitmaps.Length * 64 + i * 4);
+            }
+            for (int i = 0; i < bitmaps.Length; i++)
+                bw.Write(Enumerable.Repeat((byte)(i + 1), 64).ToArray());
+            for (int i = 0; i < sounds.Length; i++)
+                bw.Write(Enumerable.Repeat((byte)(i + 1), 4).ToArray());
+            return ms.ToArray();
+        }
+
+        [Test]
+        public void ReadReplacesBitmapsAndSoundsFromPreviousRead()
+        {
+            Descent1PIGFile piggie = new(loadData: false);
+            piggie.Read(new MemoryStream(MakePigWithoutGameData(new[] { "old1", "old2", "old3" }, new[] { "olds1", "olds2" })));
+            piggie.Read(new MemoryStream(MakePigWithoutGameData(new[] { "new1", "new2" }, new[] { "news1" })));
+
+            Assert.That(piggie.Bitmaps.Select(b => b.Name).ToArray(), Is.EqualTo(new[] { "bogus", "new1", "new2" }));
+            Assert.That(piggie.Bitmaps[2].GetData(), Is.EqualTo(Enumerable.Repeat((byte)2, 64).ToArray()));
+            Assert.That(piggie.Sounds.Select(s => s.Name).ToArray(), Is.EqualTo(new[] { "news1" }));
+            Assert.That(piggie.Sounds[0].Data, Is.EqualTo(new byte[] { 1, 1, 1, 1 }));
+        }
+
+        [Test]
+        public void FailedReadKeepsOldBitmapsAndSounds()
+        {
+            Descent1PIGFile piggie = new(loadData: false);
+            piggie.Read(new MemoryStream(MakePigWithoutGameData(new[] { "old1", "old2" }, new[] { "olds1" })));
+
+            byte[] saved = MakePigWithoutGameData(new[] { "new1" }, new[] { "news1" });
+            //Mark the bitmap as compressed, so that its pixel data starts with a length field
+            const int flagsOffset = 8 + 8 + 3; //Bitmap and sound count, name, then frame data, width and height
+            int directoryEnd = saved.Length - 64 - 4;
+            saved[flagsOffset] = PIGImage.BM_FLAG_RLE;
+            BitConverter.GetBytes(64).CopyTo(saved, directoryEnd);
+
+            //Cut the file off at every point up to the end of the length field. Read doesn't notice if the data after that is cut short.
+            for (int length = 0; length < directoryEnd + 4; length++)
+            {
+                Assert.That(() => piggie.Read(new MemoryStream(saved, 0, length)), Throws.Exception, $"Cut at {length}");
+                Assert.That(piggie.Bitmaps.Select(b => b.Name).ToArray(), Is.EqualTo(new[] { "bogus", "old1", "old2" }), $"Cut at {length}");
+                Assert.That(piggie.Sounds.Select(s => s.Name).ToArray(), Is.EqualTo(new[] { "olds1" }), $"Cut at {length}");
+            }
+
+            //The whole file is fine
+            piggie.Read(new MemoryStream(saved));
+            Assert.That(piggie.Bitmaps.Select(b => b.Name).ToArray(), Is.EqualTo(new[] { "bogus", "new1" }));
         }
 
         /// <summary>

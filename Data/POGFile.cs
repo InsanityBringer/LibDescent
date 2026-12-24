@@ -51,6 +51,7 @@ namespace LibDescent.Data
             }
 
             int textureCount = br.ReadInt32();
+            List<PIGImage> images = new List<PIGImage>();
             ushort[] replacements = new ushort[textureCount];
             for (int i = 0; i < textureCount; i++)
             {
@@ -81,23 +82,27 @@ namespace LibDescent.Data
 
                 PIGImage image = new PIGImage(lx, ly, framedata, flag, average, offset, imagename, extension);
                 image.ReplacementNum = replacements[i];
-                Bitmaps.Add(image);
+                images.Add(image);
             }
             startptr = (int)br.BaseStream.Position;
 
-            for (int i = 0; i < Bitmaps.Count; i++)
+            for (int i = 0; i < images.Count; i++)
             {
-                br.BaseStream.Seek(startptr + Bitmaps[i].Offset, SeekOrigin.Begin);
-                if (Bitmaps[i].RLECompressed)
+                br.BaseStream.Seek(startptr + images[i].Offset, SeekOrigin.Begin);
+                if (images[i].RLECompressed)
                 {
                     int compressedSize = br.ReadInt32();
-                    Bitmaps[i].Data = br.ReadBytes(compressedSize - 4);
+                    images[i].Data = br.ReadBytes(compressedSize - 4);
                 }
                 else
                 {
-                    Bitmaps[i].Data = br.ReadBytes(Bitmaps[i].Width * Bitmaps[i].Height);
+                    images[i].Data = br.ReadBytes(images[i].Width * images[i].Height);
                 }
             }
+
+            //Only replace the old contents once everything has been read, so that a failed read leaves them alone
+            Bitmaps.Clear();
+            Bitmaps.AddRange(images);
         }
 
         public void Write(Stream stream)
