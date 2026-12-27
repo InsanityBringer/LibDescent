@@ -23,6 +23,7 @@
     <None Remove="test.rl2" />
     <None Remove="ulterior.sng" />
     <None Remove="vgame20.hmp" />
+    <None Remove="xlsegtest.rl2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -42,6 +43,7 @@
     <EmbeddedResource Include="test.rl2" />
     <EmbeddedResource Include="ulterior.sng" />
     <EmbeddedResource Include="vgame20.hmp" />
+    <EmbeddedResource Include="xlsegtest.rl2" />
   </ItemGroup>
 
   <ItemGroup>

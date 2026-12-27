@@ -172,7 +172,7 @@ namespace LibDescent.Data
                     // Now match up the vertices
                     // Find the vertex of the other side that matches the first vertex of this side
                     int? matchingVertexNum = null;
-                    for (int vertexNum = 0; vertexNum < otherSide.GetNumVertices(); vertexNum++)
+                    for (int vertexNum = 0; vertexNum < otherSide.VertexSlotCount; vertexNum++)
                     {
                         if (side.GetVertex(0).Location == otherSide.GetVertex(vertexNum).Location)
                         {
@@ -190,10 +190,10 @@ namespace LibDescent.Data
 
                     // Walk through vertices in opposite directions - vertex n+1 of this side is joined
                     // to vertex n-1 of the other side
-                    for (int vertexNum = 0; vertexNum < side.GetNumVertices(); vertexNum++)
+                    for (int vertexNum = 0; vertexNum < side.VertexSlotCount; vertexNum++)
                     {
                         int otherVertexNum = matchingVertexNum.Value - vertexNum;
-                        if (otherVertexNum < 0) { otherVertexNum += otherSide.GetNumVertices(); }
+                        if (otherVertexNum < 0) { otherVertexNum += otherSide.VertexSlotCount; }
                         var vertex = side.GetVertex(vertexNum);
                         var otherVertex = otherSide.GetVertex(otherVertexNum);
                         if (vertex.Location == otherVertex.Location)
@@ -306,6 +306,9 @@ namespace LibDescent.Data
                 }
                 var segment = new Segment(Segment.MaxSides, Segment.MaxVertices);
                 segments[segmentId] = segment;
+                var sideUvls = new Uvl[Segment.MaxSides][];
+                var sideVertexSlots = new byte[Segment.MaxSides][];
+                var rawVertexIds = new ushort[Segment.MaxVertices];
 
                 // Read sides
                 for (uint sideNum = 0; sideNum < segment.Sides.Length; sideNum++)
@@ -328,29 +331,18 @@ namespace LibDescent.Data
                     (var overlayIndex, var overlayRotation) = BlockCommon.ReadSecondaryTexture(reader, true);
                     side.OverlayTextureIndex = overlayIndex;
                     side.OverlayRotation = overlayRotation;
+                    // Texture coordinates are listed per distinct vertex, then mapped to side positions
+                    // once we know the segment's shape
+                    sideUvls[sideNum] = new Uvl[side.Uvls.Length];
                     for (int i = 0; i < side.Uvls.Length; i++)
                     {
-                        side.Uvls[i] = BlockCommon.ReadUvl(reader);
+                        sideUvls[sideNum][i] = BlockCommon.ReadUvl(reader);
                     }
 
-                    // Vertex mapping
+                    // Side to segment vertex slot mapping. For cubic segments this matches Segment.SideVerts;
+                    // non-cubic (D2X-XL) segments pad it with BLX_SIDE_VERTEX_ID_NONE (0xFF).
                     uint[] sideVertexIds = BlockCommon.ReadExtendedSideVertexIds(reader);
-                    foreach (uint sideVertexId in sideVertexIds)
-                    {
-                        // BLX_SIDE_VERTEX_ID_NONE (0xFF) = no vertex
-                        // D2X-XL uses these for non-cuboid segment support. We don't have that yet - more design work needed
-                        if (sideVertexId == BLX_SIDE_VERTEX_ID_NONE)
-                        {
-                            throw new NotSupportedException($"Found non-quadrilateral side {sideNum} at line {reader.LastLineNumber}, "
-                                + "which is currently unsupported.");
-                        }
-
-                        // Except for non-cuboid segments, side vertex ids appear to match Segment.SideVerts anyway, so we can ignore them
-                    }
-                    // This is what DLE does here - for future reference
-                    /*for (int j = 0; j < 4; j++)
-                        pSide->m_vertexIdIndex[j] = ubyte(sideVertexIds[j]);
-                    pSide->DetectShape();*/
+                    sideVertexSlots[sideNum] = Array.ConvertAll(sideVertexIds, id => id > BLX_SIDE_VERTEX_ID_NONE ? (byte)BLX_SIDE_VERTEX_ID_NONE : (byte)id);
 
                     // Animated lights
                     if (hasVariableLight)
@@ -419,19 +411,15 @@ namespace LibDescent.Data
                 segmentConnections[segmentId] = BlockCommon.ReadSegmentChildren(reader);
 
                 // Read vertices
-                /*pSegment->m_nShape = 0;*/ // DLE non-cuboid - for reference
                 for (uint vertexNum = 0; vertexNum < Segment.MaxVertices; vertexNum++)
                 {
                     (var vertexLocation, var fileVertexNum) = BlockCommon.ReadVertex(reader, true);
+                    rawVertexIds[vertexNum] = (ushort)Math.Min(fileVertexNum, ushort.MaxValue);
 
-                    // Non-cuboid segment support
-                    /*pSegment->m_info.vertexIds[i] = fileVertexNum;*/
+                    // Ids above BLX_MAX_VERTEX_NUM mark slots removed by collapsing an edge (non-cubic segment)
                     if (fileVertexNum > BLX_MAX_VERTEX_NUM)
                     {
-                        throw new NotSupportedException($"Found non-cuboid segment {segmentId} at line {reader.LastLineNumber}, "
-                            + "which is currently unsupported.");
-                        /*pSegment->m_nShape++;
-                        continue;*/
+                        continue;
                     }
 
                     if (!vertices.ContainsKey(fileVertexNum))
@@ -439,6 +427,19 @@ namespace LibDescent.Data
                         vertices[fileVertexNum] = new LevelVertex(vertexLocation);
                     }
                     segment.Vertices[vertexNum] = vertices[fileVertexNum];
+                }
+
+                bool hasCollapsedSlots = segment.Vertices.Contains(null);
+                if (hasCollapsedSlots &&
+                    !CollapsedSegmentLoadHelper.TryResolveCollapsedSlots(segment, rawVertexIds, sideVertexSlots))
+                {
+                    throw new InvalidDataException($"Vertex IDs and side vertex IDs for segment {segmentId} at line {reader.LastLineNumber} "
+                        + "do not describe a valid cube with collapsed edges.");
+                }
+                foreach (var side in segment.Sides)
+                {
+                    CollapsedSegmentLoadHelper.SetSideUvls(side, sideUvls[side.SideNum],
+                        hasCollapsedSlots ? sideVertexSlots[side.SideNum] : null);
                 }
 
                 segment.Light = new Fix(BlockCommon.ReadValue<int>(reader, "static_light"));
@@ -647,7 +648,7 @@ namespace LibDescent.Data
 
                 foreach (Side side in segment.Sides)
                 {
-                    for (int vertexNum = 0; vertexNum < side.GetNumVertices(); vertexNum++)
+                    for (int vertexNum = 0; vertexNum < side.VertexSlotCount; vertexNum++)
                     {
                         side.GetVertex(vertexNum).ConnectedSides.Add((side, (uint)vertexNum));
                     }

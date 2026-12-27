@@ -32,11 +32,11 @@ namespace LibDescent.Data
     {
         public const int MaxVertices = 4;
 
-        public Side(Segment parent, uint sideNum, uint numVertices = MaxVertices)
+        public Side(Segment parent, uint sideNum)
         {
             Segment = parent;
             SideNum = sideNum;
-            Uvls = new Uvl[numVertices];
+            Uvls = new Uvl[MaxVertices];
         }
 
         public Wall Wall { get; set; }
@@ -60,7 +60,7 @@ namespace LibDescent.Data
         {
             get
             {
-                var vertices = GetAllVertices();
+                LevelVertex[] vertices = DistinctVertices;
                 return new FixVector(
                     x: vertices.Average(v => v.X),
                     y: vertices.Average(v => v.Y),
@@ -73,12 +73,13 @@ namespace LibDescent.Data
         {
             get
             {
-                if (GetNumVertices() < 3)
-                    throw new InvalidOperationException($"Illegal vertex count {GetNumVertices()}");
-                else if (GetNumVertices() == 3)
+                LevelVertex[] distinctVertices = DistinctVertices;
+                if (distinctVertices.Length < 3)
+                    throw new InvalidOperationException($"Illegal vertex count {distinctVertices.Length}");
+                else if (distinctVertices.Length == 3)
                     return TriangulationType.None;
 
-                var vertices = GetAllVertices().ToList().ConvertAll(v => (Vector3)v.Location);
+                var vertices = distinctVertices.ToList().ConvertAll(v => (Vector3)v.Location);
                 var triangle012 = Plane.CreateFromVertices(vertices[0], vertices[1], vertices[2]);
                 double dot = Vector3.Dot(triangle012.Normal, vertices[3] - vertices[1]);
                 if (Math.Abs(dot) < 0.0001)
@@ -104,7 +105,7 @@ namespace LibDescent.Data
             get
             {
                 Tuple<FixVector, FixVector> result;
-                var vertices = GetAllVertices().ToList().ConvertAll(v => (Vector3)v.Location);
+                var vertices = DistinctVertices.ToList().ConvertAll(v => (Vector3)v.Location);
                 switch (Triangulation)
                 {
                     case TriangulationType.None:
@@ -139,16 +140,90 @@ namespace LibDescent.Data
 
         // Indicates if there is a visible texture on this side
         public bool IsVisible => (ConnectedSegment == null) || (Wall != null && Wall.Type != WallType.Open);
+
+        /// <summary>
+        /// The number of vertex slots on this side. This is always 4, even if some of the slots
+        /// share a vertex (see <see cref="DistinctVertices"/>).
+        /// </summary>
+        public int VertexSlotCount => MaxVertices;
+
         #endregion
 
-        public int GetNumVertices() => Uvls.Length;
-
+        /// <summary>
+        /// Gets the vertex at a given slot (0-3) of this side, in cube order.
+        /// </summary>
         public LevelVertex GetVertex(int v) => Segment.GetVertex(SideNum, v);
+
+        #region Non-cubic segment support
+
+        /// <summary>
+        /// Gets the slots (0-3) of this side's distinct vertices, in winding order.
+        /// For a side of a cubic segment this is always { 0, 1, 2, 3 }. When slots share a vertex
+        /// because an edge has been collapsed, only the first slot with that vertex is included.
+        /// D2X-XL levels may start at a different vertex, but share the same order otherwise.
+        /// </summary>
+        public int[] GetDistinctVertexSlots()
+        {
+            var slots = new List<int>(MaxVertices);
+            for (int p = 0; p < VertexSlotCount; p++)
+            {
+                LevelVertex vertex = GetVertex(p);
+                if (!slots.Any(q => GetVertex(q) == vertex))
+                {
+                    slots.Add(p);
+                }
+            }
+            return slots.ToArray();
+        }
+
+        /// <summary>
+        /// Gets this side's distinct vertices, in winding order.
+        /// </summary>
+        public LevelVertex[] DistinctVertices => Array.ConvertAll(GetDistinctVertexSlots(), p => GetVertex(p));
+
+        /// <summary>
+        /// The number of distinct vertices of this side: 4 (quad), 3 (triangle), or 2/1 if the side has been
+        /// collapsed to a line or point.
+        /// </summary>
+        public int DistinctVertexCount => GetDistinctVertexSlots().Length;
+
+        /// <summary>
+        /// True if this side has been collapsed to a line or point, i.e. has no area.
+        /// Degenerate sides cannot be textured, connected to another segment, or have walls.
+        /// </summary>
+        public bool IsDegenerate => DistinctVertexCount < 3;
+
+        /// <summary>
+        /// True if the given edge of this side has been collapsed (both its ends are the same vertex).
+        /// </summary>
+        public bool IsEdgeCollapsed(Edge edge)
+        {
+            return GetVertex((int)edge) == GetVertex(((int)edge + 1) % VertexSlotCount);
+        }
+
+        /// <summary>
+        /// Finds the vertex slot on this side at which a real (not collapsed) edge starts from the
+        /// vertex specified.
+        /// Returns -1 if the vertex is not on this side, or if the side has been collapsed to a point.
+        /// </summary>
+        internal int FindEdgeStart(LevelVertex vertex)
+        {
+            for (int p = 0; p < VertexSlotCount; p++)
+            {
+                if (GetVertex(p) == vertex && !IsEdgeCollapsed((Edge)p))
+                {
+                    return p;
+                }
+            }
+            return -1;
+        }
+
+        #endregion
 
         // Slow, consider optimizing if it's needed often
         internal LevelVertex[] GetAllVertices()
         {
-            LevelVertex[] vertices = new LevelVertex[GetNumVertices()];
+            LevelVertex[] vertices = new LevelVertex[VertexSlotCount];
             for (int v = 0; v < vertices.Length; v++)
             {
                 vertices[v] = GetVertex(v);
@@ -168,30 +243,28 @@ namespace LibDescent.Data
         /// <returns>The side joined to this side, or null if this side is not joined.</returns>
         public Side GetJoinedSide()
         {
-            if (ConnectedSegment == null)
-            {
-                return null;
-            }
-
-            // An exception will be thrown if only this side is connected.
-            return ConnectedSegment.Sides.First(otherSide => IsJoinedTo(otherSide, vertexList: GetAllVertices()));
+            return ConnectedSegment?.Sides.FirstOrDefault(otherSide => IsJoinedTo(otherSide));
         }
 
-        internal bool IsJoinedTo(Side otherSide, bool checkVertices = true, LevelVertex[] vertexList = null)
+        internal bool IsJoinedTo(Side otherSide, bool checkVertices = true)
         {
-            if (otherSide.ConnectedSegment != Segment || GetNumVertices() != otherSide.GetNumVertices())
+            if (otherSide.ConnectedSegment != Segment)
             {
                 return false;
             }
 
             if (checkVertices)
             {
+                if (DistinctVertexCount != otherSide.DistinctVertexCount)
+                {
+                    return false;
+                }
+
                 // Do a vertex test to handle cases where multiple sides are joined (the segment will be illegal,
                 // but we still want predictable behavior)
-                var vertices = vertexList ?? GetAllVertices();
-                for (int v = 0; v < otherSide.GetNumVertices(); v++)
+                foreach (LevelVertex otherVertex in otherSide.DistinctVertices)
                 {
-                    if (!vertices.Contains(otherSide.GetVertex(v)))
+                    if (!DistinctVertices.Contains(otherVertex))
                     {
                         return false;
                     }
@@ -219,6 +292,11 @@ namespace LibDescent.Data
         {
             var sideToTest = this;
             var edgeToTest = atEdge;
+            if (IsEdgeCollapsed(atEdge))
+            {
+                // No real edge here (non-cubic segment), so nothing is attached to it
+                return null;
+            }
 
             do
             {
@@ -238,7 +316,7 @@ namespace LibDescent.Data
                 // Find matching edge
                 var firstEdgeVertex = sideToTest.GetVertex((int)edgeToTest);
                 sideToTest = nextSideToTest;
-                edgeToTest = (Edge)Array.IndexOf(nextSideToTest.GetAllVertices(), firstEdgeVertex);
+                edgeToTest = (Edge)nextSideToTest.FindEdgeStart(firstEdgeVertex);
                 if ((int)edgeToTest == -1)
                 {
                     // Vertex not found in joined face - this is a geometry error
@@ -260,7 +338,7 @@ namespace LibDescent.Data
 
         public IEnumerable<LevelVertex> GetSharedVertices(Side other)
         {
-            return GetAllVertices().Where(v => v.ConnectedSides.Any(item => item.side == other));
+            return DistinctVertices.Where(v => v.ConnectedSides.Any(item => item.side == other));
         }
     }
 }
