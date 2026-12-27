@@ -95,6 +95,7 @@ namespace LibDescent.Data
         private Dictionary<Segment, uint> _segmentMatcenLinks = new Dictionary<Segment, uint>();
         private Dictionary<Wall, byte> _wallTriggerLinks = new Dictionary<Wall, byte>();
         private Dictionary<Wall, uint> _wallLinkedWalls = new Dictionary<Wall, uint>();
+        private ushort[] _rawSegmentVertexIds;
 
         protected abstract ILevel Level { get; }
 
@@ -234,19 +235,55 @@ namespace LibDescent.Data
 
         private void ReadSegmentVertices(BinaryReader reader, Segment segment)
         {
+            var rawVertexIds = new ushort[Segment.MaxVertices];
             for (uint i = 0; i < Segment.MaxVertices; i++)
             {
-                var vertexNum = reader.ReadInt16();
-                segment.Vertices[i] = Level.Vertices[vertexNum];
+                // D2X-XL (level version 25+): high IDs (above 0xFFF7) mark slots removed by collapsing an edge
+                // of the segment. DLE writes these as 0xFFFF - (slot that replaced this one); D2X-XL itself just
+                // treats any out-of-range id as "no vertex" and relies on the side corner lists.
+                rawVertexIds[i] = reader.ReadUInt16();
+                if (rawVertexIds[i] < Level.Vertices.Count)
+                {
+                    segment.Vertices[i] = Level.Vertices[rawVertexIds[i]];
+                }
+                else if (_levelVersion <= 24)
+                {
+                    throw new InvalidDataException($"Segment {Level.Segments.IndexOf(segment)} has invalid vertex id {rawVertexIds[i]}.");
+                }
+            }
+            _rawSegmentVertexIds = rawVertexIds;
+        }
+
+        // Called once the whole segment has been read (D2X-XL side vertex lists come after the vertices).
+        private void FinishSegmentVertices(Segment segment, byte[][] sideVertexSlots, Uvl[][] fileUvls)
+        {
+            bool hasCollapsedSlots = segment.Vertices.Contains(null);
+            if (hasCollapsedSlots)
+            {
+                if (sideVertexSlots[0] == null ||
+                    !CollapsedSegmentLoadHelper.TryResolveCollapsedSlots(segment, _rawSegmentVertexIds, sideVertexSlots))
+                {
+                    throw new InvalidDataException(
+                        $"Segment {Level.Segments.IndexOf(segment)}'s vertex IDs and side vertex IDs do not describe a valid segment.");
+                }
+            }
+
+            for (uint i = 0; i < Segment.MaxVertices; i++)
+            {
                 segment.Vertices[i].ConnectedSegments.Add((segment, i));
             }
 
-            // Connect vertices to sides
             foreach (var side in segment.Sides)
             {
-                for (int vertexNum = 0; vertexNum < side.GetNumVertices(); vertexNum++)
+                // Connect vertices to sides
+                for (int vertexNum = 0; vertexNum < side.VertexSlotCount; vertexNum++)
                 {
                     side.GetVertex(vertexNum).ConnectedSides.Add((side, (uint)vertexNum));
+                }
+
+                if (fileUvls[side.SideNum] != null)
+                {
+                    CollapsedSegmentLoadHelper.SetSideUvls(side, fileUvls[side.SideNum], hasCollapsedSlots ? sideVertexSlots[side.SideNum] : null);
                 }
             }
         }
@@ -296,18 +333,20 @@ namespace LibDescent.Data
 
         private void ReadSegmentTextures(BinaryReader reader, Segment segment)
         {
+            var sideVertexSlots = new byte[Segment.MaxSides][];
+            var fileUvls = new Uvl[Segment.MaxSides][];
+
             for (int sideNum = 0; sideNum < Segment.MaxSides; sideNum++)
             {
                 var side = segment.Sides[sideNum];
 
                 if (_levelVersion > 24)
                 {
-                    // D2X-XL also has a list of the segment vertex IDs for the side here.
-                    // This is for non-cubic segment support (not implemented yet).
-                    for (int i = 0; i < Side.MaxVertices; i++)
-                    {
-                        _ = reader.ReadByte();
-                    }
+                    // Recent D2X-XL levels have an array of indices for the side's vertices into
+                    // the segment's vertex slot list. For sides that have fewer than 4 vertices
+                    // (i.e. non-cubic segments) the array is padded with 0xFF for the remaining
+                    // vertex slots.
+                    sideVertexSlots[sideNum] = reader.ReadBytes(Side.MaxVertices);
                 }
 
                 // Only read textures if this side has any
@@ -326,13 +365,16 @@ namespace LibDescent.Data
                         side.OverlayRotation = (OverlayRotation)((rawTextureIndex & 0xc000u) >> 14);
                     }
 
+                    fileUvls[sideNum] = new Uvl[Side.MaxVertices];
                     for (int uv = 0; uv < Side.MaxVertices; uv++)
                     {
-                        var uvl = Uvl.FromRawValues(reader.ReadInt16(), reader.ReadInt16(), reader.ReadUInt16());
-                        side.Uvls[uv] = uvl;
+                        fileUvls[sideNum][uv] = Uvl.FromRawValues(reader.ReadInt16(), reader.ReadInt16(), reader.ReadUInt16());
                     }
                 }
             }
+
+            // Now that side vertex lists are loaded, we can finish setting up segment geometry
+            FinishSegmentVertices(segment, sideVertexSlots, fileUvls);
         }
 
         private void LoadGameInfo(BinaryReader reader)
@@ -1498,9 +1540,28 @@ namespace LibDescent.Data
 
         private void WriteSegmentVertices(BinaryWriter writer, Segment segment)
         {
-            foreach (var vertex in segment.Vertices)
+            if (LevelVersion <= 24 && !segment.IsCubic)
             {
-                writer.Write((ushort)Level.Vertices.IndexOf(vertex));
+                throw new InvalidOperationException(
+                    $"Segment {Level.Segments.IndexOf(segment)} is not cubic; this requires D2X-XL level version 25 or later.");
+            }
+            if (!segment.IsCubic && !segment.IsValidShape(out string reason))
+            {
+                throw new InvalidOperationException($"Segment {Level.Segments.IndexOf(segment)} has an invalid shape: {reason}.");
+            }
+
+            for (int slot = 0; slot < Segment.MaxVertices; slot++)
+            {
+                int primarySlot = segment.GetPrimarySlot(slot);
+                if (primarySlot != slot)
+                {
+                    // Collapsed slot: same convention as DLE, 0xFFFF - (slot holding the vertex)
+                    writer.Write((ushort)(0xFFFF - primarySlot));
+                }
+                else
+                {
+                    writer.Write((ushort)Level.Vertices.IndexOf(segment.Vertices[slot]));
+                }
             }
         }
 
@@ -1552,12 +1613,15 @@ namespace LibDescent.Data
         {
             foreach (var side in segment.Sides)
             {
+                int[] vertexSlots = side.GetDistinctVertexSlots();
                 if (LevelVersion > 24)
                 {
-                    // Write D2X-XL side vertex -> segment vertex table
+                    // Write D2X-XL side vertex -> segment vertex slot table, padded with 0xFF for non-quad sides
                     for (int i = 0; i < Side.MaxVertices; i++)
                     {
-                        writer.Write((byte)segment.Vertices.IndexOf(side.GetVertex(i)));
+                        writer.Write(i < vertexSlots.Length
+                            ? (byte)segment.GetPrimarySlot(Segment.GetSideVertexSlot(side.SideNum, vertexSlots[i]))
+                            : (byte)0xFF);
                     }
                 }
 
@@ -1577,8 +1641,10 @@ namespace LibDescent.Data
                         writer.Write(rawTextureIndex);
                     }
 
-                    foreach (var uvl in side.Uvls)
+                    // The file always has room for four UVLs. Sides with fewer corners fill the rest with zeros.
+                    for (int i = 0; i < Side.MaxVertices; i++)
                     {
+                        var uvl = i < vertexSlots.Length ? side.Uvls[vertexSlots[i]] : default;
                         var rawUvl = uvl.ToRawValues();
                         writer.Write(rawUvl.u);
                         writer.Write(rawUvl.v);
