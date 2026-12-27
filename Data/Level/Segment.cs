@@ -265,11 +265,38 @@ namespace LibDescent.Data
         RedTeam = 2,
     }
 
+    /// <summary>
+    /// Special properties of a D2X-XL segment. A segment can have any combination of these.
+    /// </summary>
+    [Flags]
+    public enum SegProperties : byte
+    {
+        None = 0,
+        Water = 1,
+        Lava = 2,
+        Blocked = 4,
+        NoDamage = 8,
+        Outdoors = 16, // DLE calls this "self illuminate"
+        LightFog = 32,
+        DenseFog = 64,
+    }
+
     public class SegmentGroup : List<D2XXLSegment> { }
 
     public class D2XXLSegment : Segment
     {
         public SegOwner Owner { get; set; } = SegOwner.Neutral;
         public SegmentGroup Group { get; set; }
+        public SegProperties Properties { get; set; }
+
+        /// <summary>
+        /// The amount of shield a player in this segment loses per second.
+        /// </summary>
+        public short ShieldDamage { get; set; }
+
+        /// <summary>
+        /// The amount of energy a player in this segment loses per second.
+        /// </summary>
+        public short EnergyDamage { get; set; }
     }
 }

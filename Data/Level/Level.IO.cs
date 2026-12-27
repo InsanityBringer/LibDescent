@@ -315,20 +315,45 @@ namespace LibDescent.Data
         private void ReadSegmentSpecial(BinaryReader reader, Segment segment)
         {
             segment.Function = (SegFunction)reader.ReadByte();
-            var matcenNum = reader.ReadByte();
-            // fuelcen number
-            _ = _levelVersion > 5 ? reader.ReadByte() : reader.ReadInt16();
-
-            if (matcenNum != 0xFF)
+            int matcenNum;
+            if (_levelVersion >= 24)
             {
-                _segmentMatcenLinks[segment] = matcenNum;
+                // D2X-XL made the matcen and fuelcen numbers wider in this version
+                matcenNum = reader.ReadInt16();
+                _ = reader.ReadInt16(); // fuelcen number
+            }
+            else
+            {
+                matcenNum = reader.ReadByte();
+                if (matcenNum == 0xFF)
+                {
+                    matcenNum = -1;
+                }
+                // fuelcen number
+                _ = _levelVersion > 5 ? reader.ReadByte() : reader.ReadInt16();
+            }
+
+            if (matcenNum >= 0)
+            {
+                LinkSegmentToMatcen(segment, (uint)matcenNum);
             }
 
             if (_levelVersion > 5)
             {
                 segment.Flags = reader.ReadByte();
+                // DLE also expects these fields in version 20, but D2X-XL itself doesn't until 21
+                if (_levelVersion > 20)
+                {
+                    ReadXLSegmentSpecial(reader, (D2XXLSegment)segment);
+                }
                 segment.Light = new Fix(reader.ReadInt32());
             }
+        }
+
+        // Matcens have not been read yet, so we need to record the numbers and link later
+        protected virtual void LinkSegmentToMatcen(Segment segment, uint matcenNum)
+        {
+            _segmentMatcenLinks[segment] = matcenNum;
         }
 
         private void ReadSegmentTextures(BinaryReader reader, Segment segment)
@@ -840,6 +865,7 @@ namespace LibDescent.Data
         protected abstract void CheckLevelVersion();
         protected abstract void LoadVersionSpecificLevelInfo(BinaryReader reader);
         protected abstract void ReadXLSegmentData(BinaryReader reader, D2XXLSegment xlSegment);
+        protected abstract void ReadXLSegmentSpecial(BinaryReader reader, D2XXLSegment xlSegment);
         protected abstract void LoadVersionSpecificMineData(BinaryReader reader);
         protected abstract ITrigger ReadTrigger(BinaryReader reader);
         protected abstract void AddTrigger(ITrigger trigger);
@@ -875,7 +901,9 @@ namespace LibDescent.Data
 
         protected override void LoadVersionSpecificLevelInfo(BinaryReader reader) { }
 
-        protected override void ReadXLSegmentData(BinaryReader reader, D2XXLSegment xlSegment) { }
+        protected override void ReadXLSegmentData(BinaryReader reader, D2XXLSegment xlSegment) => throw new InvalidOperationException();
+
+        protected override void ReadXLSegmentSpecial(BinaryReader reader, D2XXLSegment xlSegment) => throw new InvalidOperationException();
 
         protected override void LoadVersionSpecificMineData(BinaryReader reader) { }
 
@@ -1004,7 +1032,9 @@ namespace LibDescent.Data
             }
         }
 
-        protected override void ReadXLSegmentData(BinaryReader reader, D2XXLSegment xlSegment) { }
+        protected override void ReadXLSegmentData(BinaryReader reader, D2XXLSegment xlSegment) => throw new InvalidOperationException();
+
+        protected override void ReadXLSegmentSpecial(BinaryReader reader, D2XXLSegment xlSegment) => throw new InvalidOperationException();
 
         protected override void LoadVersionSpecificMineData(BinaryReader reader)
         {
@@ -1170,6 +1200,13 @@ namespace LibDescent.Data
             }
         }
 
+        protected override void ReadXLSegmentSpecial(BinaryReader reader, D2XXLSegment xlSegment)
+        {
+            xlSegment.Properties = (SegProperties)reader.ReadByte();
+            xlSegment.ShieldDamage = reader.ReadInt16();
+            xlSegment.EnergyDamage = reader.ReadInt16();
+        }
+
         protected override void LoadVersionSpecificMineData(BinaryReader reader)
         {
             base.LoadVersionSpecificMineData(reader);
@@ -1254,6 +1291,19 @@ namespace LibDescent.Data
             return trigger;
         }
 
+        protected override void LinkSegmentToMatcen(Segment segment, uint matcenNum)
+        {
+            // Powerup matcens are in a separate list in the file, with their own numbers
+            if (segment.Function == SegFunction.PowerupCenter)
+            {
+                _segmentPowerupMatcenLinks[segment] = matcenNum;
+            }
+            else
+            {
+                base.LinkSegmentToMatcen(segment, matcenNum);
+            }
+        }
+
         protected override void AddMatcen(IMatCenter matcen)
         {
             _xlLevel.MatCenters.Add(matcen);
@@ -1281,14 +1331,18 @@ namespace LibDescent.Data
 
                     var matcen = new PowerupMatCenter(Level.Segments[segmentNum]);
                     matcen.InitializeSpawnedPowerups(powerupFlags);
-                    matcen.HitPoints = hitPoints;
-                    matcen.Interval = interval;
+                    matcen.HitPoints = new Fix(hitPoints);
+                    matcen.Interval = new Fix(interval);
                     AddMatcen(matcen);
                 }
 
+                var powerupMatcens = Level.GetPowerupMatCenters();
                 foreach (var segmentPowerupMatcenLink in _segmentPowerupMatcenLinks)
                 {
-                    segmentPowerupMatcenLink.Key.MatCenter = Level.MatCenters[(int)segmentPowerupMatcenLink.Value];
+                    if (segmentPowerupMatcenLink.Value < powerupMatcens.Count)
+                    {
+                        segmentPowerupMatcenLink.Key.MatCenter = powerupMatcens[(int)segmentPowerupMatcenLink.Value];
+                    }
                 }
             }
         }
@@ -1502,25 +1556,45 @@ namespace LibDescent.Data
         private void WriteSegmentSpecialData(BinaryWriter writer, Segment segment)
         {
             writer.Write((byte)segment.Function);
-            byte matcenIndex = (segment.MatCenter == null) ? (byte)0xFF :
-                (byte)Level.MatCenters.IndexOf(segment.MatCenter);
-            writer.Write(matcenIndex);
+            int matcenIndex = GetMatcenIndex(segment.MatCenter);
             var fuelcenIndex = SegmentIsFuelcen(segment) ?
                 _fuelcens.IndexOf(segment) : -1;
-            if (LevelVersion > 5)
+            if (LevelVersion >= 24)
             {
+                writer.Write((short)matcenIndex);
+                writer.Write((short)fuelcenIndex);
+            }
+            else if (LevelVersion > 5)
+            {
+                writer.Write((byte)matcenIndex);
                 writer.Write((byte)fuelcenIndex);
             }
             else
             {
+                writer.Write((byte)matcenIndex);
                 writer.Write((short)fuelcenIndex);
             }
 
             if (LevelVersion > 5)
             {
                 writer.Write(segment.Flags);
+                if (LevelVersion > 20)
+                {
+                    var xlSegment = segment as D2XXLSegment;
+                    writer.Write((byte)(xlSegment?.Properties ?? SegProperties.None));
+                    writer.Write(xlSegment?.ShieldDamage ?? (short)0);
+                    writer.Write(xlSegment?.EnergyDamage ?? (short)0);
+                }
                 writer.Write(segment.Light.value);
             }
+        }
+
+        // Robot and powerup matcens are written to separate lists, so each kind has its own numbers.
+        // Returns -1 if there is no matcen.
+        private int GetMatcenIndex(IMatCenter matcen)
+        {
+            bool matcenIsPowerup = matcen is PowerupMatCenter;
+            return Level.MatCenters.Where(m => (m is PowerupMatCenter) == matcenIsPowerup).ToList().IndexOf(matcen);
         }
 
         private bool SegmentIsFuelcen(Segment segment)
@@ -2707,8 +2781,8 @@ namespace LibDescent.Data
                 writer.Write((short)_fuelcens.IndexOf(matcen.Segment));
             }
 
-            fileInfo.matcenSize = (powerupMatcens.Count > 0) ?
-                (int)writer.BaseStream.Position - fileInfo.matcenOffset : 0;
+            // Note that this is the size of one matcen, not the whole list
+            fileInfo.powerupMatcenSize = 20;
         }
     }
 }

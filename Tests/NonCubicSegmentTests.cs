@@ -409,5 +409,126 @@ namespace LibDescent.Tests
                 }
             }
         }
+
+        // A level with several kinds of non-cubic segments, saved by DLE
+        private static D2XXLLevel LoadDLELevel() => D2XXLLevel.CreateFromStream(TestUtils.GetResourceStream("xlsegtest.rl2"));
+
+        private static D2XXLLevel RoundTrip(D2XXLLevel level) =>
+            D2XXLLevel.CreateFromStream(new MemoryStream(WriteLevel(level.WriteToStream)));
+
+        [Test]
+        public void TestDLELevelShapes([Values] bool resave)
+        {
+            D2XXLLevel level = resave ? RoundTrip(LoadDLELevel()) : LoadDLELevel();
+
+            // For each segment, the lowest slot that shares a vertex with each slot
+            int[][] expectedSlots =
+            [
+                [0, 1, 2, 3, 4, 5, 6, 7], // cube
+                [0, 1, 2, 3, 4, 4, 6, 6], // wedge
+                [0, 0, 2, 3, 0, 0, 6, 6], // tetrahedron
+                [0, 1, 2, 2, 4, 4, 6, 6],
+                [0, 1, 2, 3, 4, 5, 6, 3], // one collapsed edge; the list for side 0 starts at a different corner
+            ];
+            Assert.AreEqual(expectedSlots.Length, level.Segments.Count);
+            for (int i = 0; i < expectedSlots.Length; i++)
+            {
+                Segment segment = level.Segments[i];
+                Assert.AreEqual(expectedSlots[i], Enumerable.Range(0, 8).Select(segment.GetPrimarySlot), $"segment {i}");
+                Assert.IsTrue(segment.IsValidShape(out string reason), $"segment {i}: {reason}");
+            }
+
+            // Triangles, where two slots share one uvl
+            AssertUvls(level.Segments[2].Sides[1], (1343, 431, 23674), (1343, 431, 23674), (0, 2048, 23953), (0, 0, 32768));
+            AssertUvls(level.Segments[2].Sides[3], (0, -2048, 24084), (0, 0, 24051), (-2189, -1940, 28393), (-2189, -1940, 28393));
+            AssertUvls(level.Segments[3].Sides[5], (2048, 1024, 32768), (2048, 1024, 32768), (0, 2048, 32768), (0, 0, 32768));
+            AssertUvls(level.Segments[4].Sides[0], (-1024, 0, 23985), (0, 2048, 24051), (-2048, 2048, 24084), (-1024, 0, 23985));
+        }
+
+        private static void AssertUvls(Side side, params (int, int, int)[] expected)
+        {
+            Assert.AreEqual(expected, side.Uvls.Select(uvl => uvl.ToRawValues()).Select(raw => ((int)raw.u, (int)raw.v, (int)raw.l)));
+        }
+
+        [Test]
+        public void TestSegmentSpecialData([Values] bool resave)
+        {
+            D2XXLLevel level = resave ? RoundTrip(LoadDLELevel()) : LoadDLELevel();
+            foreach (Segment segment in level.Segments)
+            {
+                Assert.AreEqual(SegFunction.None, segment.Function);
+                Assert.IsNull(segment.MatCenter);
+                Assert.AreEqual(0, segment.Flags);
+                Assert.AreEqual(0x1776C0, segment.Light.value);
+            }
+        }
+
+        [Test]
+        public void TestSegmentSpecialDataMatchesDLE()
+        {
+            // The last thing we write before the game data is 15 bytes for each segment
+            D2XXLLevel level = LoadDLELevel();
+            byte[] data = WriteLevel(level.WriteToStream);
+            int size = 15 * level.Segments.Count;
+            int gameDataOffset = BitConverter.ToInt32(data, 12);
+            Assert.AreEqual(20, BitConverter.ToInt32(data, gameDataOffset + 151), "powerup matcen size with no matcens");
+            byte[] expected = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0xC0, 0x76, 0x17, 0];
+            Assert.AreEqual(Enumerable.Repeat(expected, level.Segments.Count).SelectMany(b => b), data.Skip(gameDataOffset - size).Take(size));
+        }
+
+        [Test]
+        public void TestSegmentSpecialDataRoundTrip()
+        {
+            D2XXLLevel level = LoadDLELevel();
+            // Put the powerup matcen first, so that its place in the level's list is not its number in the file
+            PowerupMatCenter powerupMatcen = new(level.Segments[1]);
+            _ = powerupMatcen.SpawnedPowerupIds.Add(5);
+            MatCenter robotMatcen = new(level.Segments[2]);
+            _ = robotMatcen.SpawnedRobotIds.Add(7);
+            level.MatCenters.Add(powerupMatcen);
+            level.MatCenters.Add(robotMatcen);
+            level.Segments[1].Function = SegFunction.PowerupCenter;
+            level.Segments[1].MatCenter = powerupMatcen;
+            level.Segments[2].Function = SegFunction.MatCenter;
+            level.Segments[2].MatCenter = robotMatcen;
+            level.Segments[3].Function = SegFunction.SkyBox;
+            for (int i = 0; i < 4; i++)
+            {
+                D2XXLSegment segment = (D2XXLSegment)level.Segments[i];
+                segment.Light = new Fix(1000 + i);
+                segment.Flags = (byte)(i + 1);
+                segment.Properties = SegProperties.Lava | (SegProperties)(16 << (i % 3));
+                segment.ShieldDamage = (short)(300 + i);
+                segment.EnergyDamage = (short)(-300 - i);
+            }
+
+            byte[] data = WriteLevel(level.WriteToStream);
+            // The file stores the size of one matcen, separately for robot and powerup matcens
+            int gameDataOffset = BitConverter.ToInt32(data, 12);
+            Assert.AreEqual(20, BitConverter.ToInt32(data, gameDataOffset + 115), "robot matcen size");
+            Assert.AreEqual(20, BitConverter.ToInt32(data, gameDataOffset + 151), "powerup matcen size");
+
+            D2XXLLevel reloaded = D2XXLLevel.CreateFromStream(new MemoryStream(data));
+
+            for (int i = 0; i < 4; i++)
+            {
+                D2XXLSegment before = (D2XXLSegment)level.Segments[i];
+                D2XXLSegment after = (D2XXLSegment)reloaded.Segments[i];
+                Assert.AreEqual(before.Function, after.Function, $"segment {i}");
+                Assert.AreEqual(before.Light.value, after.Light.value, $"segment {i}");
+                Assert.AreEqual(before.Flags, after.Flags, $"segment {i}");
+                Assert.AreEqual(before.Properties, after.Properties, $"segment {i}");
+                Assert.AreEqual(before.ShieldDamage, after.ShieldDamage, $"segment {i}");
+                Assert.AreEqual(before.EnergyDamage, after.EnergyDamage, $"segment {i}");
+            }
+            Assert.IsNull(reloaded.Segments[0].MatCenter);
+            Assert.IsNull(reloaded.Segments[3].MatCenter);
+            Assert.AreSame(reloaded.Segments[1], reloaded.Segments[1].MatCenter.Segment);
+            Assert.AreEqual(new uint[] { 5 }, ((PowerupMatCenter)reloaded.Segments[1].MatCenter).SpawnedPowerupIds);
+            Assert.AreEqual(powerupMatcen.HitPoints.value, reloaded.Segments[1].MatCenter.HitPoints.value);
+            Assert.AreEqual(powerupMatcen.Interval.value, reloaded.Segments[1].MatCenter.Interval.value);
+            Assert.AreSame(reloaded.Segments[2], reloaded.Segments[2].MatCenter.Segment);
+            Assert.AreEqual(new uint[] { 7 }, ((MatCenter)reloaded.Segments[2].MatCenter).SpawnedRobotIds);
+        }
     }
 }
